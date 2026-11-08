@@ -515,7 +515,16 @@ public class NavigationMainFragment extends Fragment {
 
     /** 在地图上叠加站点位置（红=官方，蓝=高德覆盖；有偏移时画橙色连线） */
     public void drawStationMarkers(List<LatLng> officialPoints, List<String> names, List<LatLng> amapPoints) {
-        if (navigation != null) navigation.drawStationMarkers(officialPoints, names, amapPoints);
+        drawStationMarkers(officialPoints, names, amapPoints, false);
+    }
+
+    /**
+     * 在地图上叠加站点位置（红=官方 + 来源覆盖点；有偏移时画连线）。
+     * 覆盖点配色区分来源：高德=深蓝「（高德）」+ 橙线；暨阳行=天蓝「（暨阳行）」+ 品红线。
+     */
+    public void drawStationMarkers(List<LatLng> officialPoints, List<String> names,
+                                   List<LatLng> overridePoints, boolean isJyx) {
+        if (navigation != null) navigation.drawStationMarkers(officialPoints, names, overridePoints, isJyx);
     }
 
     /** 清除地图上的站点对比 marker */

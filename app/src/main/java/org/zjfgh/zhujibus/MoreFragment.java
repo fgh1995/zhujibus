@@ -57,6 +57,7 @@ public class MoreFragment extends Fragment {
     private TextView cardReaderTime;
     private Runnable timeUpdateRunnable;
     private View amapCoordCard; // 高德坐标切换按钮，用于切换高亮态
+    private View jyxCoordCard; // 暨阳行坐标切换按钮，用于切换高亮态
     private View stationMarkerCard; // 站点坐标标记按钮，用于切换高亮态
     private AnnouncementFormatManager formatManager; // 报站格式管理（懒加载）
 
@@ -117,6 +118,8 @@ public class MoreFragment extends Fragment {
         // 仅诸暨市显示"站点坐标来源：高德"切换按钮（其他城市坐标本就来自高德）
         if (region != null && region.adCode.startsWith("330681")) {
             list.add(new FunctionItem("使用高德站点坐标", "amap_coord", R.drawable.ic_directions));
+            // 仅诸暨市显示"使用暨阳行坐标"切换按钮（暨阳行平台仅覆盖诸暨）
+            list.add(new FunctionItem("使用暨阳行坐标", "jyx_coord", R.drawable.icon_jinyangxing));
         }
         // 站点坐标标记：开启后在地图上叠加官方红点 + 高德蓝点对比（默认关闭）。
         // 对所有地区开放——非诸暨也需要用它核对高德站点坐标是否准确，不应按地区隐藏。
@@ -177,6 +180,14 @@ public class MoreFragment extends Fragment {
                 applyAmapCoordActive(active);
             }
 
+            // 记录暨阳行坐标按钮，用于切换高亮态（风格与「高德坐标」按钮一致）
+            if ("jyx_coord".equals(item.getId())) {
+                jyxCoordCard = card;
+                boolean active = getActivity() instanceof BusLineDetailActivity
+                        && ((BusLineDetailActivity) getActivity()).isJyxCoordActive();
+                applyJyxCoordActive(active);
+            }
+
             // 记录站点坐标标记按钮，用于切换高亮态
             if ("station_markers".equals(item.getId())) {
                 stationMarkerCard = card;
@@ -209,6 +220,12 @@ public class MoreFragment extends Fragment {
                 ((BusLineDetailActivity) getActivity()).toggleAmapCoordSource();
             }
             break;
+        case "jyx_coord":
+            // 切换站点坐标来源（暨阳行 / 诸暨官方）
+            if (getActivity() instanceof BusLineDetailActivity) {
+                ((BusLineDetailActivity) getActivity()).toggleJyxCoordSource();
+            }
+            break;
         case "simulate_report":
             // 打开模拟报站设置页（设置时速 / 起点站停留 / 终点站停留，并开启位置模拟）
             showSimulateReportDialog();
@@ -235,6 +252,11 @@ public class MoreFragment extends Fragment {
         applyAmapCoordActive(active);
     }
 
+    /** 由 BusLineDetailActivity 在切换暨阳行坐标源后回调，更新按钮高亮态 */
+    public void setJyxCoordActive(boolean active) {
+        applyJyxCoordActive(active);
+    }
+
     /** 由 BusLineDetailActivity 在切换站点标记显隐后回调，更新按钮高亮态 */
     public void setStationMarkerActive(boolean active) {
         applyStationMarkerActive(active);
@@ -255,6 +277,23 @@ public class MoreFragment extends Fragment {
         if (text != null) text.setTextColor(color);
         if (icon != null) icon.setColorFilter(color);
         amapCoordCard.setAlpha(1.0f); // 背景始终与刷卡机一致，不做透明度变化
+    }
+
+    /**
+     * 应用暨阳行坐标按钮的视觉状态（风格与「高德坐标」按钮一致）：
+     * - 默认（未激活）：白字/白图标，背景与刷卡机一致。
+     * - 激活：仅把文字与图标颜色变为 #1FAACE，背景保持不变。
+     */
+    private void applyJyxCoordActive(boolean active) {
+        if (jyxCoordCard == null) return;
+        final int activeColor = Color.parseColor("#1FAACE");
+        final int defaultColor = Color.parseColor("#FFFFFF");
+        int color = active ? activeColor : defaultColor;
+        ImageView icon = jyxCoordCard.findViewById(R.id.button_card_icon);
+        TextView text = jyxCoordCard.findViewById(R.id.button_card_text);
+        if (text != null) text.setTextColor(color);
+        if (icon != null) icon.setColorFilter(color);
+        jyxCoordCard.setAlpha(1.0f); // 背景始终与刷卡机一致，不做透明度变化
     }
 
     /**

@@ -41,7 +41,21 @@ public class BusRealTimeManager {
      * 高德与诸暨官方坐标同为 GCJ-02，可直接替换；GPS 报站与地图均读取本列表。
      */
     public int applyAmapCoordOverride(List<LatLonPoint> amapPoints) {
-        if (stationList == null || amapPoints == null) return 0;
+        return applyCoordOverrideInternal(amapPoints);
+    }
+
+    /**
+     * 用暨阳行（ibuscloud）站点坐标覆盖官方坐标（按站点序号匹配）。
+     * 暨阳行与诸暨官方坐标同为 GCJ-02，可直接替换；与高德覆盖共用同一份
+     * 官方坐标备份与恢复通道，同一时间仅允许一种坐标来源覆盖生效。
+     */
+    public int applyJyxCoordOverride(List<LatLonPoint> jyxPoints) {
+        return applyCoordOverrideInternal(jyxPoints);
+    }
+
+    /** 覆盖实现：首次覆盖前备份官方坐标，之后按序号就地替换（null 项跳过保持原坐标） */
+    private int applyCoordOverrideInternal(List<LatLonPoint> points) {
+        if (stationList == null || points == null) return 0;
         if (amapOverrideBackup == null) {
             amapOverrideBackup = new ArrayList<>();
             for (BusApiClient.BusLineStation s : stationList) {
@@ -53,10 +67,10 @@ public class BusRealTimeManager {
                 amapOverrideBackup.add(b);
             }
         }
-        int n = Math.min(stationList.size(), amapPoints.size());
+        int n = Math.min(stationList.size(), points.size());
         int applied = 0;
         for (int i = 0; i < n; i++) {
-            LatLonPoint p = amapPoints.get(i);
+            LatLonPoint p = points.get(i);
             if (p == null) continue;
             BusApiClient.BusLineStation s = stationList.get(i);
             s.poiOriginLat = p.getLatitude();

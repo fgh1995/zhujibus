@@ -126,7 +126,7 @@ public class AmapNavigationView implements LocationSource, AMapLocationListener,
     // ⭐ 沿线方向箭头 marker 列表（参考 CSDN 方案：Marker + setRotation）
     private final List<Marker> arrowMarkers = new ArrayList<>();
     private BitmapDescriptor arrowMarkerIcon;
-    // ⭐ 站点对比叠加：官方点（红）/ 高德覆盖点（蓝）marker，以及两者偏移连线
+    // ⭐ 站点对比叠加：官方点（红）+ 来源覆盖点（高德=深蓝 / 暨阳行=天蓝），偏移连线（高德=橙 / 暨阳行=品红）
     private final List<Marker> stationMarkers = new ArrayList<>();
     private final List<Polyline> stationOffsetLines = new ArrayList<>();
     // ⭐ 当前地图缩放级别（用于箭头密度自适应）
@@ -1575,16 +1575,37 @@ public class AmapNavigationView implements LocationSource, AMapLocationListener,
     }
 
     /**
-     * 在地图上叠加站点位置用于对比：
-     * officialPoints 画红色官方点；amapPoints 非 null/非空时叠加蓝色高德覆盖点；
-     * 同一站点两者平面偏移 > 2m 时画一条橙色连线高亮差异。每次调用先清空旧的。
-     *
-     * @param names 与 officialPoints 同序的站名（用于 marker title），可空。
+     * 在地图上叠加站点位置用于对比（高德来源，蓝色高德点 + 橙色偏移连线，见 {@link
+     * #drawStationMarkers(List, List, List, boolean)}）。
      */
     public void drawStationMarkers(List<LatLng> officialPoints, List<String> names, List<LatLng> amapPoints) {
+        drawStationMarkers(officialPoints, names, amapPoints, false);
+    }
+
+    /**
+     * 在地图上叠加站点位置用于对比：
+     * officialPoints 画红色官方点；overridePoints 非 null/非空时叠加来源覆盖点；
+     * 同一站点两者平面偏移 > 2m 时画连线高亮差异。每次调用先清空旧的。
+     * 两套来源配色/命名完全独立，避免混淆：
+     * <ul>
+     *   <li>高德（isJyx=false）：深蓝 marker +「（高德）」标题 + 橙色偏移连线</li>
+     *   <li>暨阳行（isJyx=true）：天蓝 marker +「（暨阳行）」标题 + 品红偏移连线</li>
+     * </ul>
+     *
+     * @param names          与 officialPoints 同序的站名（用于 marker title），可空。
+     * @param overridePoints 覆盖坐标点（与 officialPoints 同序，null 项跳过）
+     * @param isJyx          覆盖点来源是否为暨阳行（决定 marker 颜色/标题与连线颜色）
+     */
+    public void drawStationMarkers(List<LatLng> officialPoints, List<String> names,
+                                   List<LatLng> overridePoints, boolean isJyx) {
         clearStationMarkers();
         if (aMap == null || officialPoints == null) return;
-        boolean hasAmap = amapPoints != null && !amapPoints.isEmpty();
+        boolean hasOverride = overridePoints != null && !overridePoints.isEmpty();
+        // 来源配色：高德=深蓝(HUE_BLUE)/橙线，暨阳行=天蓝(HUE_AZURE)/品红线，标题同时区分来源
+        float overrideHue = isJyx ? BitmapDescriptorFactory.HUE_AZURE : BitmapDescriptorFactory.HUE_BLUE;
+        String sourceLabel = isJyx ? "（暨阳行）" : "（高德）";
+        String sourceName = isJyx ? "暨阳行" : "高德";
+        int offsetLineColor = isJyx ? 0xFFFF00FF : 0xFFFFA500;
         int n = officialPoints.size();
         for (int i = 0; i < n; i++) {
             LatLng o = officialPoints.get(i);
@@ -1597,20 +1618,20 @@ public class AmapNavigationView implements LocationSource, AMapLocationListener,
                     .anchor(0.5f, 0.5f)
                     .zIndex(2f));
             stationMarkers.add(om);
-            if (hasAmap && i < amapPoints.size()) {
-                LatLng g = amapPoints.get(i);
+            if (hasOverride && i < overridePoints.size()) {
+                LatLng g = overridePoints.get(i);
                 if (g != null) {
                     Marker gm = aMap.addMarker(new MarkerOptions()
                             .position(g)
-                            .icon(BitmapDescriptorFactory.defaultMarker(BitmapDescriptorFactory.HUE_BLUE))
-                            .title(name != null ? name + "（高德）" : "高德")
+                            .icon(BitmapDescriptorFactory.defaultMarker(overrideHue))
+                            .title(name != null ? name + sourceLabel : sourceName)
                             .anchor(0.5f, 0.5f)
                             .zIndex(2f));
                     stationMarkers.add(gm);
                     float dist = AMapUtils.calculateLineDistance(o, g);
                     if (dist > 2f) {
                         Polyline pl = aMap.addPolyline(new PolylineOptions()
-                                .add(o, g).color(0xFFFFA500).width(3f).zIndex(1f));
+                                .add(o, g).color(offsetLineColor).width(3f).zIndex(1f));
                         stationOffsetLines.add(pl);
                     }
                 }

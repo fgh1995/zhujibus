@@ -4,7 +4,9 @@ pluginManagement {
         maven { url 'https://maven.aliyun.com/repository/google' }
         maven { url 'https://maven.aliyun.com/repository/public' }
         maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
-        // 官方源（兜底）
+        // 国内兜底：腾讯云公共仓库（代理 Maven Central + JCenter）
+        maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
+        // 最后兜底：官方源（仅前面全部未命中时才访问）
         google {
             content {
                 includeGroupByRegex("com\\.android.*")
@@ -12,7 +14,6 @@ pluginManagement {
                 includeGroupByRegex("androidx.*")
             }
         }
-        mavenCentral()
         gradlePluginPortal()
     }
 }
@@ -26,11 +27,16 @@ dependencyResolutionManagement {
         maven { url 'https://maven.aliyun.com/repository/jcenter' }
         // 高德地图 SDK 仓库
         maven { url 'https://maven.aliyun.com/repository/public' }
-        // 官方源（兜底）
-        google()
-        mavenCentral()
-        // JitPack 仓库（GitHub 上的开源库，如 EZLedView-SNAPSHOT）
-        maven { url 'https://jitpack.io' }
+        // 国内兜底：腾讯云公共仓库（代理 Maven Central + JCenter）
+        maven { url 'https://mirrors.cloud.tencent.com/nexus/repository/maven-public/' }
+        // JitPack 仓库（GitHub 上的开源库，如 EZLedView-SNAPSHOT），
+        // Aliyun/腾讯云均不镜像 JitPack，仅对 com.github.* 组放行，其余依赖不会访问国外源
+        maven {
+            url 'https://jitpack.io'
+            content {
+                includeGroup("com.github.*")
+            }
+        }
     }
 }
 

@@ -419,9 +419,20 @@ public class BusLineDetailActivity extends AppCompatActivity implements BusRealT
     // 站点坐标标记（官方红点 + 高德蓝点对比）显隐开关，默认关闭
     private boolean stationMarkerEnabled = false;
 
+    // ==================== 暨阳行坐标来源切换（仅诸暨可用） ====================
+
+    // 按方向缓存暨阳行坐标覆盖点（key = currentDirection：1=上行，2=下行），切换方向时直接应用
+    private final Map<Integer, List<LatLonPoint>> jyxCoordCache = new HashMap<>();
+    private boolean jyxCoordEnabled = false;
+
     /** 当前是否处于高德坐标覆盖模式（供 MoreFragment 按钮初始状态） */
     public boolean isAmapCoordActive() {
         return amapCoordEnabled;
+    }
+
+    /** 当前是否处于暨阳行坐标覆盖模式（供 MoreFragment 按钮初始状态） */
+    public boolean isJyxCoordActive() {
+        return jyxCoordEnabled;
     }
 
     /** 当前是否显示站点坐标对比标记（供 MoreFragment 按钮初始状态） */
@@ -571,6 +582,8 @@ public class BusLineDetailActivity extends AppCompatActivity implements BusRealT
             Toast.makeText(this, "已恢复诸暨官方坐标", Toast.LENGTH_SHORT).show();
             return;
         }
+        // 暨阳行覆盖与高德覆盖共用官方坐标备份通道：启用高德前先关闭暨阳行覆盖
+        if (jyxCoordEnabled) revertJyxCoordSilently();
         enableAmapCoord();
     }
 
@@ -1068,8 +1081,8 @@ public class BusLineDetailActivity extends AppCompatActivity implements BusRealT
 
     /**
      * 在地图上叠加显示站点位置用于对比：
-     * 红色=官方原始坐标，蓝色=高德覆盖坐标（仅启用高德坐标时叠加）；
-     * 同站两点平面偏移 > 2m 时画橙色连线高亮差异。
+     * 红色=官方原始坐标；覆盖点配色区分来源——
+     * 高德=深蓝「（高德）」+ 橙色偏移连线，暨阳行=天蓝「（暨阳行）」+ 品红偏移连线（互斥，同一时间只有一种叠加）。
      * 仅当 stationMarkerEnabled（站点坐标标记开关）开启时才绘制，否则清除。
      */
     private void refreshStationMarkers() {
@@ -1099,17 +1112,284 @@ public class BusLineDetailActivity extends AppCompatActivity implements BusRealT
         }
 
         List<com.amap.api.maps.model.LatLng> amapLatLng = null;
-        if (amapCoordEnabled) {
-            List<LatLonPoint> ap = amapCoordCache.get(currentDirection);
-            if (ap != null) {
-                amapLatLng = new ArrayList<>();
-                for (LatLonPoint p : ap) {
-                    amapLatLng.add(p != null
-                            ? new com.amap.api.maps.model.LatLng(p.getLatitude(), p.getLongitude()) : null);
-                }
+        // 蓝点=覆盖坐标；暨阳行/高德覆盖互斥，按当前生效来源取缓存
+        List<LatLonPoint> overridePts = jyxCoordEnabled
+                ? jyxCoordCache.get(currentDirection)
+                : (amapCoordEnabled ? amapCoordCache.get(currentDirection) : null);
+        if (overridePts != null) {
+            amapLatLng = new ArrayList<>();
+            for (LatLonPoint p : overridePts) {
+                amapLatLng.add(p != null
+                        ? new com.amap.api.maps.model.LatLng(p.getLatitude(), p.getLongitude()) : null);
             }
         }
-        navigationMainFragment.drawStationMarkers(officialLatLng, names, amapLatLng);
+        // 覆盖点来源标志：暨阳行/高德互斥，按当前生效来源传给地图层（决定配色与标题）
+        navigationMainFragment.drawStationMarkers(officialLatLng, names, amapLatLng, jyxCoordEnabled);
+    }
+
+    // ==================== 暨阳行（ibuscloud）坐标来源切换实现 ====================
+
+    /** 归一化站名：统一括号为半角、去空格（端点匹配/站名匹配共用） */
+    private static String normNameForJyx(String s) {
+        if (s == null) return "";
+        return s.replace("（", "(").replace("）", ")").replace(" ", "").trim();
+    }
+
+    /** 去掉括号及其内容（站名三级匹配的二次兜底） */
+    private static String stripParensForJyx(String s) {
+        String n = normNameForJyx(s);
+        int i = n.indexOf('(');
+        return i >= 0 ? n.substring(0, i) : n;
+    }
+
+    /** 静默关闭暨阳行覆盖并恢复官方坐标（不弹提示，供切换到高德覆盖前调用） */
+    private void revertJyxCoordSilently() {
+        if (!jyxCoordEnabled) return;
+        if (realTimeManager != null) realTimeManager.revertAmapCoordOverride();
+        jyxCoordEnabled = false;
+        jyxCoordCache.clear();
+        if (moreFragment != null) moreFragment.setJyxCoordActive(false);
+    }
+
+    /** 暨阳行坐标来源按钮：已启用则恢复诸暨官方，未启用则拉取暨阳行数据并按方向匹配缓存 */
+    public void toggleJyxCoordSource() {
+        if (fromAmap) {
+            Toast.makeText(this, "仅诸暨官方接口线路支持暨阳行坐标", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (realTimeManager == null) {
+            Toast.makeText(this, "尚未加载线路，无法切换坐标源", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (jyxCoordEnabled) {
+            realTimeManager.revertAmapCoordOverride();
+            jyxCoordEnabled = false;
+            jyxCoordCache.clear();
+            redrawCurrentLine();
+            refreshStationMarkers();
+            if (moreFragment != null) moreFragment.setJyxCoordActive(false);
+            Toast.makeText(this, "已恢复诸暨官方坐标", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        enableJyxCoord();
+    }
+
+    /** 启用暨阳行坐标：拉取线路概要 -> 两个方向详情 -> 站名对齐 -> 应用当前方向 */
+    private void enableJyxCoord() {
+        if (cachedResponse == null || cachedResponse.data == null) {
+            Toast.makeText(this, "线路数据未加载", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 地域门禁：暨阳行平台仅覆盖诸暨（按钮入口已按区域隐藏，这里二次校验）
+        BusRegion region = new RegionManager(this).getSelectedRegion();
+        if (region == null || region.adCode == null || !region.adCode.startsWith("330681")) {
+            Toast.makeText(this, "暨阳行坐标仅诸暨可用", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        // 高德覆盖与暨阳行覆盖共用官方坐标备份通道：启用暨阳行前先关闭高德覆盖
+        if (amapCoordEnabled) {
+            if (realTimeManager != null) realTimeManager.revertAmapCoordOverride();
+            amapCoordEnabled = false;
+            amapCoordCache.clear();
+            if (moreFragment != null) moreFragment.setAmapCoordActive(false);
+        }
+        final String rawLineName = cachedResponse.data.lineName;
+        // 查询名候选依次尝试：完整线路名（"28路"）→ 去掉"路"（"28"）→ 纯数字，
+        // 首个能查到概要的候选生效（实测 "28路" 与 "28" 均可，兼容不同线路命名）
+        final List<String> candidates = new ArrayList<>();
+        String raw = rawLineName == null ? "" : rawLineName.trim();
+        if (!raw.isEmpty()) candidates.add(raw);
+        String stripped = raw.endsWith("路") ? raw.substring(0, raw.length() - 1) : raw;
+        if (!stripped.isEmpty() && !candidates.contains(stripped)) candidates.add(stripped);
+        String digits = stripped.replaceAll("[^0-9]", "");
+        if (!digits.isEmpty() && !candidates.contains(digits)) candidates.add(digits);
+        if (candidates.isEmpty()) {
+            Toast.makeText(this, "线路名无法转换为暨阳行查询名", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Toast.makeText(this, "正在获取暨阳行坐标…", Toast.LENGTH_SHORT).show();
+        Log.i(TAG, "暨阳行坐标覆盖开始：lineName=" + rawLineName + " 候选=" + candidates);
+        final IBusCloudApiClient client = new IBusCloudApiClient();
+        tryCandidatesSequentially(client, candidates, 0);
+    }
+
+    /** 依次尝试线路名候选（"28路"→"28"）；首个查到概要的候选进入方向拉取 */
+    private void tryCandidatesSequentially(final IBusCloudApiClient client,
+                                           final List<String> candidates, final int idx) {
+        if (idx >= candidates.size()) {
+            runOnUiThread(() -> Toast.makeText(BusLineDetailActivity.this,
+                    "暨阳行平台未找到该线路", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        client.findRoutesByName(candidates.get(idx),
+                new IBusCloudApiClient.ApiCallback<List<IBusCloudApiClient.RouteBrief>>() {
+                    @Override
+                    public void onSuccess(List<IBusCloudApiClient.RouteBrief> routes) {
+                        if (routes == null || routes.isEmpty()) {
+                            tryCandidatesSequentially(client, candidates, idx + 1);
+                            return;
+                        }
+                        fetchAndApplyJyxCoords(client, routes);
+                    }
+
+                    @Override
+                    public void onError(String message) {
+                        runOnUiThread(() -> Toast.makeText(BusLineDetailActivity.this,
+                                "获取暨阳行坐标失败：" + message, Toast.LENGTH_SHORT).show());
+                    }
+                });
+    }
+
+    /**
+     * 概要到手后：把 ibuscloud direction(4/5) 与官方 up/down 按起终点重合度贪心配对，
+     * 逐方向拉取详情站点坐标，全部完成后按站名对齐官方站点序并应用。
+     */
+    private void fetchAndApplyJyxCoords(final IBusCloudApiClient client,
+                                        final List<IBusCloudApiClient.RouteBrief> routes) {
+        final BusApiClient.BusLineDetailData data = cachedResponse.data;
+        final Map<Integer, IBusCloudApiClient.RouteBrief> briefByDir = new HashMap<>();
+        final List<IBusCloudApiClient.RouteBrief> pool = new ArrayList<>(routes);
+        for (int officialDir = 1; officialDir <= 2; officialDir++) {
+            BusApiClient.BusLineDirection od = (officialDir == 1) ? data.up : data.down;
+            if (od == null) continue;
+            IBusCloudApiClient.RouteBrief best = null;
+            int bestScore = -1;
+            for (IBusCloudApiClient.RouteBrief b : pool) {
+                int score = 0;
+                if (normNameForJyx(b.origin).equals(normNameForJyx(od.startStation))) score++;
+                if (normNameForJyx(b.terminal).equals(normNameForJyx(od.endStation))) score++;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = b;
+                }
+            }
+            if (best != null) {
+                briefByDir.put(officialDir, best);
+                pool.remove(best);
+            }
+        }
+        if (briefByDir.isEmpty()) {
+            runOnUiThread(() -> Toast.makeText(BusLineDetailActivity.this,
+                    "暨阳行线路方向无法与官方上下行匹配", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        final AtomicInteger pending = new AtomicInteger(briefByDir.size());
+        final Map<Integer, IBusCloudApiClient.RouteStops> stopsByDir = new HashMap<>();
+        for (final Map.Entry<Integer, IBusCloudApiClient.RouteBrief> e : briefByDir.entrySet()) {
+            client.getRouteStops(e.getValue().routeNo, e.getValue().direction,
+                    new IBusCloudApiClient.ApiCallback<IBusCloudApiClient.RouteStops>() {
+                        @Override
+                        public void onSuccess(IBusCloudApiClient.RouteStops result) {
+                            stopsByDir.put(e.getKey(), result);
+                            if (pending.decrementAndGet() == 0) {
+                                buildAndApplyJyxCoords(data, briefByDir, stopsByDir);
+                            }
+                        }
+
+                        @Override
+                        public void onError(String message) {
+                            Log.e(TAG, "暨阳行坐标覆盖[方向" + e.getValue().direction + "] 拉取失败：" + message);
+                            if (pending.decrementAndGet() == 0) {
+                                buildAndApplyJyxCoords(data, briefByDir, stopsByDir);
+                            }
+                        }
+                    });
+        }
+    }
+
+    /** 两个方向都取完后：按站名把暨阳行坐标对齐到官方站点序，缓存并应用当前方向 */
+    private void buildAndApplyJyxCoords(BusApiClient.BusLineDetailData data,
+                                        Map<Integer, IBusCloudApiClient.RouteBrief> briefByDir,
+                                        Map<Integer, IBusCloudApiClient.RouteStops> stopsByDir) {
+        jyxCoordCache.clear();
+        int covered = 0, total = 0;
+        for (Map.Entry<Integer, IBusCloudApiClient.RouteBrief> e : briefByDir.entrySet()) {
+            BusApiClient.BusLineDirection od = (e.getKey() == 1) ? data.up : data.down;
+            IBusCloudApiClient.RouteStops stops = stopsByDir.get(e.getKey());
+            if (od == null || od.stationList == null || stops == null || stops.stops.isEmpty()) continue;
+            List<LatLonPoint> pts = alignJyxStopsToOfficial(od.stationList, stops.stops);
+            jyxCoordCache.put(e.getKey(), pts);
+            total += pts.size();
+            for (LatLonPoint p : pts) if (p != null) covered++;
+        }
+        if (jyxCoordCache.isEmpty()) {
+            runOnUiThread(() -> Toast.makeText(BusLineDetailActivity.this,
+                    "暨阳行站点数据为空，未应用坐标", Toast.LENGTH_SHORT).show());
+            return;
+        }
+        jyxCoordEnabled = true;
+        List<LatLonPoint> curPts = jyxCoordCache.get(currentDirection);
+        int applied = 0;
+        if (curPts != null && realTimeManager != null) {
+            applied = realTimeManager.applyJyxCoordOverride(curPts);
+            redrawCurrentLine();
+            refreshStationMarkers();
+        }
+        if (moreFragment != null) moreFragment.setJyxCoordActive(true);
+        Log.d(TAG, "暨阳行坐标双向缓存完成：覆盖 " + covered + "/" + total
+                + " 站，当前方向应用 " + applied + " 站");
+        final int curTotal = (curPts == null) ? 0 : curPts.size();
+        final int curKeep = curTotal - applied;
+        final int fApplied = applied;
+        runOnUiThread(() -> Toast.makeText(BusLineDetailActivity.this,
+                "已应用暨阳行坐标（本方向覆盖 " + fApplied + "/" + curTotal + " 站"
+                        + (curKeep > 0 ? "，" + curKeep + " 站保持原坐标" : "") + "）",
+                Toast.LENGTH_SHORT).show());
+    }
+
+    /**
+     * 按站名把暨阳行站点坐标对齐到官方 stationList 顺序（三级匹配，与高德覆盖同思路）：
+     * ① 原始名精确；② 归一化名（统一括号宽度/去空格）；③ 去括号（仅当本方向无同名碰撞）。
+     * 匹配不上的站输出 null（保持原接口坐标），输出顺序与 officialList 一致。
+     */
+    private static List<LatLonPoint> alignJyxStopsToOfficial(List<BusApiClient.BusLineStation> officialList,
+                                                             List<IBusCloudApiClient.RouteStop> jyxStops) {
+        Map<String, IBusCloudApiClient.RouteStop> exactMap = new HashMap<>();
+        Map<String, IBusCloudApiClient.RouteStop> normMap = new HashMap<>();
+        Map<String, IBusCloudApiClient.RouteStop> stripMap = new HashMap<>();
+        Map<String, Integer> stripCount = new HashMap<>();
+        for (IBusCloudApiClient.RouteStop st : jyxStops) {
+            if (st == null || st.stopName == null) continue;
+            exactMap.putIfAbsent(st.stopName, st);
+            normMap.putIfAbsent(normNameForJyx(st.stopName), st);
+            String sp = stripParensForJyx(st.stopName);
+            if (!sp.isEmpty()) {
+                stripCount.merge(sp, 1, Integer::sum);
+                stripMap.putIfAbsent(sp, st);
+            }
+        }
+        List<LatLonPoint> out = new ArrayList<>(Collections.nCopies(officialList.size(), (LatLonPoint) null));
+        int directHit = 0, normHit = 0, stripHit = 0;
+        List<String> unmatched = new ArrayList<>();
+        for (int i = 0; i < officialList.size(); i++) {
+            String name = officialList.get(i).stationName;
+            if (name == null || name.isEmpty()) continue;
+            IBusCloudApiClient.RouteStop hit = exactMap.get(name);
+            if (hit != null) {
+                directHit++;
+            } else {
+                hit = normMap.get(normNameForJyx(name));
+                if (hit != null) {
+                    normHit++;
+                } else {
+                    String sp = stripParensForJyx(name);
+                    if (!sp.isEmpty() && stripCount.getOrDefault(sp, 0) == 1) {
+                        hit = stripMap.get(sp);
+                        if (hit != null) stripHit++;
+                    }
+                }
+            }
+            if (hit != null) {
+                out.set(i, new LatLonPoint(hit.lat, hit.lng));
+            } else {
+                unmatched.add(name);
+            }
+        }
+        Log.i(TAG, "暨阳行坐标覆盖[匹配] 直接命中=" + directHit
+                + "，归一化命中=" + normHit + "，去括号命中=" + stripHit
+                + "，未匹配=" + unmatched.size()
+                + (unmatched.isEmpty() ? "" : "：" + unmatched));
+        return out;
     }
 
     private static final double STATION_PROXIMITY_THRESHOLD_METERS = 50.0;
@@ -3784,6 +4064,11 @@ public class BusLineDetailActivity extends AppCompatActivity implements BusRealT
                 if (amapCoordEnabled) {
                     List<LatLonPoint> pts = amapCoordCache.get(currentDirection);
                     if (pts != null) realTimeManager.applyAmapCoordOverride(pts);
+                }
+                // 若已启用暨阳行坐标覆盖：直接套用该方向缓存，无需重新查询
+                if (jyxCoordEnabled) {
+                    List<LatLonPoint> pts = jyxCoordCache.get(currentDirection);
+                    if (pts != null) realTimeManager.applyJyxCoordOverride(pts);
                 }
                 // 在地图上叠加站点位置（官方 + 高德覆盖对比）
                 refreshStationMarkers();
