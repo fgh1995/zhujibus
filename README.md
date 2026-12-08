@@ -11,9 +11,9 @@
 若音频文件的位深或声道数与其他文件不一致，会进行实时转换，报站将出现一定的延时。
 ---
 # 下载地址（哪个快用哪个）：
-https://gh-proxy.org/https://github.com/fgh1995/zhujibus/releases/download/Release/zhujibus-102046-release.apk
+https://gh-proxy.org/https://github.com/fgh1995/zhujibus/releases/download/Release/zhujibus-102050-release.apk
 # 备用：
-https://github.360967.xyz/https://github.com/fgh1995/zhujibus/releases/download/Release/zhujibus-102046-release.apk
+https://github.360967.xyz/https://github.com/fgh1995/zhujibus/releases/download/Release/zhujibus-102050-release.apk
 # 赞助二维码1：
 <img width="1242" height="1692" alt="mm_facetoface_collect_qrcode_1791196704492" src="https://github.360967.xyz/https://github.com/user-attachments/assets/d40e4173-e9a3-4cf7-bde9-d6c9b077847b" />
 # 赞助二维码2：
