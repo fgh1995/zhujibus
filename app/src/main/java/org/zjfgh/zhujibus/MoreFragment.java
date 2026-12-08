@@ -4,8 +4,10 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
+import android.provider.DocumentsContract;
 import android.text.Editable;
 import android.text.TextWatcher;
 import android.util.Log;
@@ -13,6 +15,8 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
+import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
@@ -20,16 +24,15 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
+import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import org.zjfgh.zhujibus.AnnouncementFormatter;
-import org.zjfgh.zhujibus.AnnouncementFormatManager;
-import org.zjfgh.zhujibus.AnnouncementStateProvider;
-import org.zjfgh.zhujibus.TTSUtils;
-
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
+import androidx.appcompat.app.AlertDialog;
 import androidx.fragment.app.Fragment;
 import androidx.gridlayout.widget.GridLayout;
 
@@ -60,9 +63,18 @@ public class MoreFragment extends Fragment {
     private View jyxCoordCard; // 暨阳行坐标切换按钮，用于切换高亮态
     private View stationMarkerCard; // 站点坐标标记按钮，用于切换高亮态
     private AnnouncementFormatManager formatManager; // 报站格式管理（懒加载）
+    private ActivityResultLauncher<Uri> voicePackDirPickerLauncher;
+    private TextView voicePackPathText;
 
     public static MoreFragment newInstance() {
         return new MoreFragment();
+    }
+
+    @Override
+    public void onCreate(@Nullable Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        voicePackDirPickerLauncher = registerForActivityResult(
+                new ActivityResultContracts.OpenDocumentTree(), this::onVoicePackDirPicked);
     }
 
     @Nullable
@@ -435,6 +447,7 @@ public class MoreFragment extends Fragment {
                 .setText("报站格式模板语法：\n普通文字直接朗读\n{变量} 替换为实时信息\n[语音包] 播放自定义音频\n点右侧 ? 看完整说明与示例");
 
         dialogView.findViewById(R.id.format_help_btn).setOnClickListener(v -> showTemplateHelpDialog());
+        setupAudioFormatSection(dialogView);
 
         AnnouncementFormatManager fmt = getFormatManager();
         boolean custom = fmt.getMode() == AnnouncementFormatManager.Mode.CUSTOM;
@@ -485,6 +498,8 @@ public class MoreFragment extends Fragment {
                 .setText("LED 文本模板语法（仅文本，不支持语音包）：\n普通文字直接显示\n{变量} 替换为实时信息\n点右侧 ? 看完整说明与示例");
 
         dialogView.findViewById(R.id.format_help_btn).setOnClickListener(v -> showTemplateHelpDialog());
+        View audioSection = dialogView.findViewById(R.id.format_audio_section);
+        if (audioSection != null) audioSection.setVisibility(View.GONE);
 
         AnnouncementFormatManager fmt = getFormatManager();
         boolean ledCustom = fmt.getLedMode() == AnnouncementFormatManager.Mode.CUSTOM;
@@ -511,6 +526,118 @@ public class MoreFragment extends Fragment {
         dialogView.setLayoutParams(params);
         container.addView(dialogView);
         animatePanelIn(dialogView);
+    }
+
+    // ===== 语音包目录与转换参数 =====
+
+    /** 绑定目录选择与四个转换参数控件（仅语音格式设置面板调用）。 */
+    private void setupAudioFormatSection(View dialogView) {
+        View section = dialogView.findViewById(R.id.format_audio_section);
+        if (section == null) return;
+        section.setVisibility(View.VISIBLE);
+        voicePackPathText = dialogView.findViewById(R.id.voice_pack_path_text);
+        refreshVoicePackPathText();
+        dialogView.findViewById(R.id.btn_pick_voice_pack_dir).setOnClickListener(v -> {
+            PermissionUtils.ensureStoragePermission(requireActivity());
+            voicePackDirPickerLauncher.launch(null);
+        });
+
+        AudioFormatManager afm = AudioFormatManager.getInstance(requireContext());
+        bindSpinner(dialogView, R.id.spinner_sample_rate, AudioFormatManager.SAMPLE_RATE_LABELS,
+                AudioFormatManager.indexOf(AudioFormatManager.SAMPLE_RATES, afm.getSampleRate()),
+                pos -> afm.setSampleRate(AudioFormatManager.SAMPLE_RATES[pos]));
+        bindSpinner(dialogView, R.id.spinner_bit_depth, AudioFormatManager.BIT_DEPTH_LABELS,
+                AudioFormatManager.indexOf(AudioFormatManager.BIT_DEPTHS, afm.getBitsPerSample()),
+                pos -> afm.setBitsPerSample(AudioFormatManager.BIT_DEPTHS[pos]));
+        bindSpinner(dialogView, R.id.spinner_audio_format, AudioFormatManager.FORMAT_LABELS,
+                AudioFormatManager.indexOf(AudioFormatManager.FORMATS, afm.getPreferredFormat()),
+                pos -> afm.setPreferredFormat(AudioFormatManager.FORMATS[pos]));
+        bindSpinner(dialogView, R.id.spinner_channels, AudioFormatManager.CHANNEL_LABELS,
+                AudioFormatManager.indexOf(AudioFormatManager.CHANNELS, afm.getChannels()),
+                pos -> afm.setChannels(AudioFormatManager.CHANNELS[pos]));
+    }
+
+    @FunctionalInterface
+    private interface SpinnerSelection {
+        void onSelected(int position);
+    }
+
+    /** 深色面板统一风格的 Spinner（避免系统默认黑字看不清）。 */
+    private void bindSpinner(View root, int spinnerId, String[] labels, int selection, SpinnerSelection callback) {
+        Spinner spinner = root.findViewById(spinnerId);
+        if (spinner == null) return;
+        ArrayAdapter<String> adapter = new ArrayAdapter<String>(requireContext(),
+                android.R.layout.simple_spinner_item, labels) {
+            @NonNull
+            @Override
+            public View getView(int position, View convertView, @NonNull ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                tv.setTextColor(Color.WHITE);
+                tv.setBackgroundResource(R.drawable.bg_main_track);
+                tv.setPadding(12, 8, 12, 8);
+                return tv;
+            }
+
+            @NonNull
+            @Override
+            public View getDropDownView(int position, View convertView, @NonNull ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                tv.setTextColor(Color.WHITE);
+                tv.setBackgroundResource(R.drawable.bg_main_track);
+                tv.setPadding(12, 8, 12, 8);
+                return tv;
+            }
+        };
+        adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        spinner.setAdapter(adapter);
+        spinner.setSelection(selection, false);
+        spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                callback.onSelected(position);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+    }
+
+    private void refreshVoicePackPathText() {
+        if (voicePackPathText == null) return;
+        Uri uri = VoicePackManager.getInstance(requireContext()).getVoicePackTreeUri();
+        if (uri == null) {
+            voicePackPathText.setText("未选择目录");
+        } else {
+            String name = describeTreeUri(uri);
+            voicePackPathText.setText(name != null ? ("已选择：" + name) : "已选择目录");
+        }
+    }
+
+    /** 取 SAF 树 URI 对应的文件夹展示名（拿不到则回退 null）。 */
+    private String describeTreeUri(Uri treeUri) {
+        try {
+            Uri docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri,
+                    DocumentsContract.getTreeDocumentId(treeUri));
+            android.database.Cursor c = requireContext().getContentResolver().query(
+                    docUri, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst()) return c.getString(0);
+                } finally {
+                    c.close();
+                }
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "读取语音包目录名失败", e);
+        }
+        return null;
+    }
+
+    private void onVoicePackDirPicked(Uri uri) {
+        if (uri == null) return;
+        VoicePackManager.getInstance(requireContext()).setVoicePackTreeUri(uri);
+        refreshVoicePackPathText();
     }
 
     /** 打开“报站格式模板语法”详解弹窗，逐条说明各类语法与真实示例。 */
@@ -664,6 +791,17 @@ public class MoreFragment extends Fragment {
 
     /** 试听某场景的自定义报站：优先用宿主提供的实时状态，否则回退样例数据。 */
     private void previewAnnouncement(AnnouncementFormatManager.Scenario scenario) {
+        // [语音包名] 依赖用户选定的目录；未选择时静默回退 TTS 会让用户误以为语音包生效。
+        String template = getFormatManager().getTemplate(scenario);
+        if (template != null && template.matches("(?s).*\\[[^\\]]*\\].*")
+                && VoicePackManager.getInstance(requireContext()).getVoicePackTreeUri() == null) {
+            new AlertDialog.Builder(requireContext())
+                    .setTitle("未选择语音包目录")
+                    .setMessage("当前模板包含 [语音包]，但尚未选择语音包目录。请先在上方“语音包目录”中选择文件夹，相关片段才会播放自定义音频；否则将回退为 TTS 播报。")
+                    .setPositiveButton("知道了", null)
+                    .show();
+            return;
+        }
         AnnouncementFormatter.VariableContext ctx = getPreviewContext();
         TTSUtils.getInstance(requireContext()).playFormattedAnnouncement(scenario, ctx);
     }

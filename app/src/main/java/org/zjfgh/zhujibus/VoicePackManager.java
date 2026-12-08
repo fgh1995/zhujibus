@@ -222,7 +222,7 @@ public class VoicePackManager {
      * 按语音包名解析用户目录中的音频文件。
      * <p>匹配规则：目录内文件名「去扩展名后 == packName」即命中（对应模板 {@code [紫庄]}=文件「紫庄.*」），
      * 支持 {@link #SUPPORTED_AUDIO_EXT} 中的任意可播格式。命中后拷到应用 cache 并返回绝对路径，
-     * 供 {@code TTSUtils} 解码（不同格式统一重采样为 22050/单声道/16bit 后合并播出）。
+     * 供 {@code TTSUtils} 解码；同名多格式时优先使用「语音格式设置」中选定的格式。
      *
      * @param packName 模板中的语音包名（如「紫庄」）
      * @return 本地音频文件绝对路径；未配置目录 / 未命中 / 失败 返回 null（上层回退 TTS）
@@ -250,6 +250,10 @@ public class VoicePackManager {
                 int idxId = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID);
                 int idxName = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME);
                 int idxMime = c.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE);
+                // 同名多格式时按「语音格式设置」中的首选格式挑选；未设置则取第一个匹配项。
+                String preferred = AudioFormatManager.getInstance(context).getPreferredFormat();
+                String bestDocId = null;
+                String bestExt = null;
                 while (c.moveToNext()) {
                     String mime = c.getString(idxMime);
                     if (mime == null || DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) continue;
@@ -262,9 +266,15 @@ public class VoicePackManager {
                     String ext = name.substring(dot + 1).toLowerCase();
                     if (!SUPPORTED_AUDIO_EXT.contains(ext)) continue;
 
-                    String docId = c.getString(idxId);
-                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                    File local = copyUriToCache(fileUri, packName);
+                    if (bestDocId == null || (!preferred.isEmpty()
+                            && preferred.equals(ext) && !preferred.equals(bestExt))) {
+                        bestDocId = c.getString(idxId);
+                        bestExt = ext;
+                    }
+                }
+                if (bestDocId != null) {
+                    Uri fileUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, bestDocId);
+                    File local = copyUriToCache(fileUri, packName, bestExt);
                     if (local != null) {
                         userPackCache.put(packName, local);
                         return local;
@@ -280,13 +290,15 @@ public class VoicePackManager {
     }
 
     /** 把 SAF 文档 Uri 拷到应用 cache 目录（MediaExtractor 需 File 路径解码），返回本地 File。 */
-    private File copyUriToCache(Uri uri, String packName) {
+    private File copyUriToCache(Uri uri, String packName, String ext) {
         InputStream in = null;
         FileOutputStream fos = null;
         try {
             in = context.getContentResolver().openInputStream(uri);
             if (in == null) return null;
-            File out = new File(context.getCacheDir(), "userpack_" + System.nanoTime() + "_" + packName);
+            // 保留扩展名：WAV 走文件头解析（可正确读取 24/32bit、浮点等），其余走 MediaCodec 解码。
+            File out = new File(context.getCacheDir(),
+                    "userpack_" + System.nanoTime() + "_" + packName + "." + ext);
             fos = new FileOutputStream(out);
             byte[] buf = new byte[8192];
             int n;

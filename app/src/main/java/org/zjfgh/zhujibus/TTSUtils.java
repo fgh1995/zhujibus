@@ -22,6 +22,7 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -869,12 +870,15 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
         int sampleRate;
         int channels;
         int bitsPerSample;
+        /** WAV fmt 标签：1=整数 PCM，3=IEEE 浮点；解码器输出固定为 1。 */
+        int audioFormat;
 
-        WavInfo(byte[] pcmData, int sampleRate, int channels, int bitsPerSample) {
+        WavInfo(byte[] pcmData, int sampleRate, int channels, int bitsPerSample, int audioFormat) {
             this.pcmData = pcmData;
             this.sampleRate = sampleRate;
             this.channels = channels;
             this.bitsPerSample = bitsPerSample;
+            this.audioFormat = audioFormat;
         }
     }
 
@@ -891,8 +895,8 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
                         wavInfos.add(ttsWav);
                     }
                 } else if (item.type == PlaybackItem.Type.FILE_WAV) {
-                    // 支持 WAV 与 mp3/m4a/aac/ogg/flac 等压缩格式：统一解码为 16bit PCM，
-                    // 后续由 resampleAudio 重采样到 22050/单声道/16bit 合并播出（格式不统一也自动对齐）
+                    // 支持市面常见格式：WAV 直接解析，mp3/m4a/aac/ogg/flac 等由解码器转为 PCM。
+                    // 是否转换取决于各段格式是否一致 + 用户在「语音格式设置」中的目标参数。
                     WavInfo fileWav = decodeVoicePackFile(new File(item.wavFilePath));
                     if (fileWav != null && fileWav.pcmData.length > 0) {
                         wavInfos.add(fileWav);
@@ -914,33 +918,87 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
                 return;
             }
 
-            int targetSampleRate = 22050;
-            int targetChannels = 1;
-            int targetBitsPerSample = 16;
-
-            // 注意：必须从 i=0 开始。首段若未对齐目标格式（典型是 TTS 引擎合成的 WAV
-            // 采样率非 22050，如 16000Hz），会被原样拼进合并流，而合并头却声明 22050，
-            // 导致 MediaPlayer 以 22050 播放其原始 PCM —— 速度变快（22050/16000≈1.38×）。
-            // 故所有段落（含首段）统一重采样到目标格式，保证整条合并音频速度一致。
-            for (int i = 0; i < wavInfos.size(); i++) {
-                WavInfo info = wavInfos.get(i);
-                if (info.sampleRate != targetSampleRate || info.channels != targetChannels || info.bitsPerSample != targetBitsPerSample) {
-                    Log.w(TAG, "WAV格式不一致，需要重采样: " + info.sampleRate + "Hz/" + info.channels + "ch/" + info.bitsPerSample + "bit -> " + targetSampleRate + "Hz/" + targetChannels + "ch/" + targetBitsPerSample + "bit");
-                    WavInfo resampledInfo = resampleAudio(info, targetSampleRate, targetChannels, targetBitsPerSample);
-                    if (resampledInfo != null) {
-                        wavInfos.set(i, resampledInfo);
-                    }
+            // 若所有段彼此完全一致（含整数 PCM），无论用户选了什么目标都不转换，直接按该格式合并。
+            // 只有格式不一致时才使用「语音格式设置」中的目标参数；未指定的项取首段/立体声兜底。
+            AudioFormatManager afm = AudioFormatManager.getInstance(context);
+            int firstRate = wavInfos.get(0).sampleRate;
+            int firstBits = wavInfos.get(0).bitsPerSample;
+            int firstChannels = wavInfos.get(0).channels;
+            boolean sameChannels = true;
+            boolean allSameFormat = true;
+            int firstAudioFormat = wavInfos.get(0).audioFormat;
+            for (WavInfo info : wavInfos) {
+                // 浮点 WAV 之间彼此相同也算「格式一致」；只在彼此不同时才需要统一。
+                // 浮点→整数 PCM 的必然转换仍由下方 audioFormat != 1 条件处理，但采样率/位深/声道保持原样。
+                if (info.sampleRate != firstRate || info.channels != firstChannels
+                        || info.bitsPerSample != firstBits || info.audioFormat != firstAudioFormat) {
+                    allSameFormat = false;
                 }
+                if (info.channels != firstChannels) {
+                    sameChannels = false;
+                }
+            }
+            Log.d(TAG, "格式判定 allSameFormat=" + allSameFormat + " 段数=" + wavInfos.size()
+                    + " 首段=" + firstRate + "Hz/" + firstChannels + "ch/" + firstBits + "bit/fmt" + firstAudioFormat);
+            int targetSampleRate;
+            int targetBitsPerSample;
+            int targetChannels;
+            if (allSameFormat) {
+                targetSampleRate = firstRate;
+                targetBitsPerSample = firstBits;
+                targetChannels = firstChannels;
+            } else {
+                targetSampleRate = afm.getSampleRate() != AudioFormatManager.KEEP_ORIGINAL
+                        ? afm.getSampleRate() : firstRate;
+                targetBitsPerSample = afm.getBitsPerSample() != AudioFormatManager.KEEP_ORIGINAL
+                        ? afm.getBitsPerSample() : firstBits;
+                targetChannels = afm.getChannels() != AudioFormatManager.KEEP_ORIGINAL
+                        ? afm.getChannels() : (sameChannels ? firstChannels : 2);
+            }
+
+            // 格式一致（含浮点 WAV 需转为整数 PCM 的例外）才跳过转换，避免不必要的耗时；
+            // 任一格式不一致则必须转换，否则合并头声明的采样率与实际 PCM 不符会导致变快/变调。
+            long convertStart = System.currentTimeMillis();
+            boolean converted = false;
+            List<WavInfo> aligned = new ArrayList<>();
+            for (WavInfo info : wavInfos) {
+                if (info.sampleRate != targetSampleRate || info.channels != targetChannels
+                        || info.bitsPerSample != targetBitsPerSample || info.audioFormat != 1) {
+                    Log.w(TAG, "音频格式不一致，需要转换: " + info.sampleRate + "Hz/" + info.channels + "ch/"
+                            + info.bitsPerSample + "bit/fmt" + info.audioFormat + " -> " + targetSampleRate + "Hz/"
+                            + targetChannels + "ch/" + targetBitsPerSample + "bit");
+                    WavInfo convertedInfo = resampleAudio(info, targetSampleRate, targetChannels, targetBitsPerSample);
+                    if (convertedInfo == null) {
+                        Log.e(TAG, "音频格式转换失败，跳过该段: " + info.sampleRate + "Hz");
+                        continue;
+                    }
+                    aligned.add(convertedInfo);
+                    converted = true;
+                } else {
+                    aligned.add(info);
+                }
+            }
+            if (converted) {
+                Log.i(TAG, "音频格式转换耗时 " + (System.currentTimeMillis() - convertStart) + "ms -> "
+                        + targetSampleRate + "Hz/" + targetChannels + "ch/" + targetBitsPerSample + "bit");
+            }
+            if (aligned.isEmpty()) {
+                isPlaying = false;
+                mainHandler.post(() -> {
+                    abandonAudioFocus();
+                    playNextDepartureAnnouncementIfIdle();
+                });
+                return;
             }
 
             int totalPcmSize = 0;
-            for (WavInfo info : wavInfos) {
+            for (WavInfo info : aligned) {
                 totalPcmSize += info.pcmData.length;
             }
 
             byte[] mergedPcm = new byte[totalPcmSize];
             int offset = 0;
-            for (WavInfo info : wavInfos) {
+            for (WavInfo info : aligned) {
                 System.arraycopy(info.pcmData, 0, mergedPcm, offset, info.pcmData.length);
                 offset += info.pcmData.length;
             }
@@ -1090,62 +1148,76 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
         }
     }
 
+    /**
+     * 解析 WAV：按 RIFF chunk 动态定位 fmt/data，兼容 JUNK/LIST/INFO 等额外块以及非 44 字节头。
+     * 采样率/声道/位深必须从 fmt 块读取，固定偏移会在非标准头下读错并导致播放变快/变调。
+     */
     private WavInfo parseWav(byte[] wavData) {
-        if (wavData.length < 44) {
-            return new WavInfo(wavData, 16000, 1, 16);
+        if (wavData == null || wavData.length < 12) {
+            return new WavInfo(new byte[0], 16000, 1, 16, 1);
+        }
+        ByteBuffer buffer = ByteBuffer.wrap(wavData).order(ByteOrder.LITTLE_ENDIAN);
+        boolean riff = wavData[0] == 'R' && wavData[1] == 'I' && wavData[2] == 'F' && wavData[3] == 'F'
+                && wavData[8] == 'W' && wavData[9] == 'A' && wavData[10] == 'V' && wavData[11] == 'E';
+        if (!riff) {
+            // 非 WAV 容器（裸 PCM 或截断文件）：保持旧的兜底行为，避免整段变无声。
+            Log.w(TAG, "非标准 WAV 头，按裸 PCM 16000Hz/单声道/16bit 处理");
+            return new WavInfo(wavData, 16000, 1, 16, 1);
         }
 
-        ByteBuffer buffer = ByteBuffer.wrap(wavData);
-        buffer.order(ByteOrder.LITTLE_ENDIAN);
+        int channels = 1;
+        int sampleRate = 16000;
+        int bitsPerSample = 16;
+        int audioFormat = 1;
+        boolean gotFmt = false;
+        int dataOffset = -1;
+        int dataSize = 0;
 
-        buffer.position(22);
-        int channels = buffer.getShort() & 0xFFFF;
-
-        buffer.position(24);
-        int sampleRate = buffer.getInt();
-
-        buffer.position(34);
-        int bitsPerSample = buffer.getShort() & 0xFFFF;
-
-        int[] dataChunkInfo = findDataChunkInfo(wavData);
-        int dataOffset;
-        int dataSize;
-        if (dataChunkInfo != null) {
-            dataOffset = dataChunkInfo[0];
-            dataSize = dataChunkInfo[1];
-        } else {
-            dataOffset = 44;
-            dataSize = wavData.length - 44;
+        int pos = 12;
+        while (pos + 8 <= wavData.length) {
+            String id = new String(wavData, pos, 4, StandardCharsets.US_ASCII);
+            int size = buffer.getInt(pos + 4);
+            int body = pos + 8;
+            if (size < 0 || body > wavData.length) break;
+            if ("fmt ".equals(id)) {
+                if (size >= 16 && body + 16 <= wavData.length) {
+                    audioFormat = buffer.getShort(body) & 0xFFFF;
+                    channels = buffer.getShort(body + 2) & 0xFFFF;
+                    sampleRate = buffer.getInt(body + 4);
+                    bitsPerSample = buffer.getShort(body + 14) & 0xFFFF;
+                    gotFmt = true;
+                }
+            } else if ("data".equals(id)) {
+                dataOffset = body;
+                dataSize = size;
+            }
+            pos = body + size + (size & 1); // RIFF chunk 按偶数字节对齐
         }
 
+        if (!gotFmt) {
+            Log.w(TAG, "WAV 缺少 fmt 块，按默认 16000Hz/单声道/16bit 处理");
+        }
+        if (channels <= 0 || sampleRate <= 0 || bitsPerSample <= 0) {
+            Log.w(TAG, "WAV fmt 参数非法，回退默认值");
+            channels = 1;
+            sampleRate = 16000;
+            bitsPerSample = 16;
+            audioFormat = 1;
+        }
+        if (dataOffset < 0) dataOffset = 44;
+        if (dataOffset > wavData.length) dataOffset = wavData.length;
         if (dataSize <= 0 || dataOffset + dataSize > wavData.length) {
             dataSize = wavData.length - dataOffset;
         }
-
         byte[] pcm = new byte[dataSize];
         System.arraycopy(wavData, dataOffset, pcm, 0, dataSize);
-
-        return new WavInfo(pcm, sampleRate, channels, bitsPerSample);
-    }
-
-    private int[] findDataChunkInfo(byte[] wavData) {
-        for (int i = 36; i < wavData.length - 8; i++) {
-            if (wavData[i] == 'd' && wavData[i + 1] == 'a' && wavData[i + 2] == 't' && wavData[i + 3] == 'a') {
-                ByteBuffer buffer = ByteBuffer.wrap(wavData);
-                buffer.order(ByteOrder.LITTLE_ENDIAN);
-                buffer.position(i + 4);
-                int dataSize = buffer.getInt();
-                int dataOffset = i + 8;
-                return new int[]{dataOffset, dataSize};
-            }
-        }
-        return null;
+        return new WavInfo(pcm, sampleRate, channels, bitsPerSample, audioFormat);
     }
 
     /**
-     * 解码用户语音包音频文件为 16bit PCM 的 {@link WavInfo}。
-     * <p>WAV 直接读裸 PCM；压缩格式（mp3/m4a/aac/ogg/flac 等）走 MediaExtractor + MediaCodec 解码。
-     * 不同格式最终都统一重采样为 22050/单声道/16bit 后合并播出（格式不统一也自动对齐）。
+     * 解码用户语音包音频文件为 {@link WavInfo}（保留其原始采样率/声道/位深）。
+     * <p>WAV 按 fmt 块解析；压缩格式（mp3/m4a/aac/ogg/flac 等）走 MediaExtractor + MediaCodec 解码。
+     * 是否转换为统一格式由「语音格式设置」决定：各段格式相同时不转换，不同时按目标参数转换。
      *
      * @return 解码后的 PCM 信息；文件无效或解码失败返回 null（上层跳过该段）
      */
@@ -1180,6 +1252,7 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
 
             int sampleRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE);
             int channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+            int bitsPerSample = 16;
 
             extractor.selectTrack(trackIndex);
             decoder = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME));
@@ -1225,6 +1298,8 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
                     if (outFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                         channels = outFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                     }
+                    // MediaCodec 音频解码器输出固定为 16bit PCM；KEY_BITS_PER_SAMPLE 需 API 31，
+                    // 这里保持 16，位深不一致由后续 resampleAudio 统一转换。
                     continue;
                 }
                 if (outIdx < 0) continue;
@@ -1243,7 +1318,7 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
 
             byte[] pcm = pcmOut.toByteArray();
             if (pcm.length == 0) return null;
-            return new WavInfo(pcm, sampleRate, channels, 16);
+            return new WavInfo(pcm, sampleRate, channels, bitsPerSample, 1);
         } catch (Exception e) {
             Log.e(TAG, "解码压缩音频失败: " + file.getName(), e);
             return null;
@@ -1276,157 +1351,153 @@ public class TTSUtils implements TextToSpeech.OnInitListener {
         return buffer.array();
     }
 
+    /**
+     * 格式转换：在浮点域统一处理声道、位深与采样率，避免逐字节处理时的错位/越界。
+     * 支持 8/16/24/32bit 整数 PCM 与 32/64bit IEEE 浮点 WAV。
+     */
     private WavInfo resampleAudio(WavInfo source, int targetSampleRate, int targetChannels, int targetBitsPerSample) {
         try {
-            int sourceBytesPerSample = source.bitsPerSample / 8;
-            int targetBytesPerSample = targetBitsPerSample / 8;
-            int sourceBlockAlign = source.channels * sourceBytesPerSample;
-            int targetBlockAlign = targetChannels * targetBytesPerSample;
-
-            int sourceSamples = source.pcmData.length / sourceBlockAlign;
-            double ratio = (double) targetSampleRate / source.sampleRate;
-            int targetSamples = (int) (sourceSamples * ratio);
-
-            if (targetSamples <= 0) {
+            if (source.pcmData == null || source.pcmData.length == 0
+                    || source.sampleRate <= 0 || source.channels <= 0 || source.bitsPerSample <= 0) {
                 return null;
             }
-
-            byte[] targetPcm;
-            if (source.channels == targetChannels && source.bitsPerSample == targetBitsPerSample && source.sampleRate == targetSampleRate) {
-                return source;
-            }
-
-            if (source.channels == 2 && targetChannels == 1) {
-                targetPcm = convertStereoToMono(source.pcmData, source.bitsPerSample, ratio);
-            } else if (source.channels == 1 && targetChannels == 1) {
-                if (source.bitsPerSample == targetBitsPerSample && source.sampleRate == targetSampleRate) {
-                    return source;
-                }
-                targetPcm = resampleOnly(source.pcmData, source.bitsPerSample, source.sampleRate, targetSampleRate);
-            } else {
-                byte[] monoPcm = source.channels == 2 ? convertStereoToMono(source.pcmData, source.bitsPerSample, 1.0) : source.pcmData;
-                targetPcm = resampleOnly(monoPcm, source.bitsPerSample, source.sampleRate, targetSampleRate);
-            }
-
-            if (source.bitsPerSample != targetBitsPerSample) {
-                targetPcm = convertBitDepth(targetPcm, source.bitsPerSample, targetBitsPerSample);
-            }
-
-            return new WavInfo(targetPcm, targetSampleRate, targetChannels, targetBitsPerSample);
+            float[] samples = pcmToFloats(source.pcmData, source.bitsPerSample, source.audioFormat);
+            if (samples.length == 0) return null;
+            samples = changeChannels(samples, source.channels, targetChannels);
+            samples = resampleFloats(samples, source.sampleRate, targetSampleRate, targetChannels);
+            if (samples.length == 0) return null;
+            byte[] pcm = floatsToPcm(samples, targetBitsPerSample);
+            if (pcm.length == 0) return null;
+            return new WavInfo(pcm, targetSampleRate, targetChannels, targetBitsPerSample, 1);
         } catch (Exception e) {
-            Log.e(TAG, "重采样失败", e);
+            Log.e(TAG, "音频格式转换失败", e);
             return null;
         }
     }
 
-    private byte[] convertStereoToMono(byte[] stereoData, int bitsPerSample, double ratio) {
-        int bytesPerSample = bitsPerSample / 8;
-        int stereoSamples = stereoData.length / (2 * bytesPerSample);
-        int targetSamples = (int) (stereoSamples * ratio);
-        byte[] mono = new byte[targetSamples * bytesPerSample];
-
-        for (int i = 0; i < targetSamples; i++) {
-            int srcIdx = (int) (i / ratio);
-            if (srcIdx >= stereoSamples) srcIdx = stereoSamples - 1;
-
-            for (int b = 0; b < bytesPerSample; b++) {
-                int leftIdx = srcIdx * 2 * bytesPerSample + b;
-                int rightIdx = leftIdx + bytesPerSample;
-
-                if (bitsPerSample == 16) {
-                    short left = (short) ((stereoData[leftIdx + 1] << 8) | (stereoData[leftIdx] & 0xFF));
-                    short right = (short) ((stereoData[rightIdx + 1] << 8) | (stereoData[rightIdx] & 0xFF));
-                    short mixed = (short) ((left + right) / 2);
-                    mono[i * bytesPerSample + b] = (byte) (mixed & 0xFF);
-                    mono[i * bytesPerSample + b + 1] = (byte) ((mixed >> 8) & 0xFF);
-                } else if (bitsPerSample == 8) {
-                    int left = stereoData[leftIdx] & 0xFF;
-                    int right = stereoData[rightIdx] & 0xFF;
-                    int mixed = (left + right) / 2;
-                    mono[i * bytesPerSample + b] = (byte) mixed;
-                }
-            }
-        }
-        return mono;
+    private static float clamp(float value) {
+        if (Float.isNaN(value)) return 0f;
+        if (value > 1f) return 1f;
+        if (value < -1f) return -1f;
+        return value;
     }
 
-    private byte[] resampleOnly(byte[] pcmData, int bitsPerSample, int sourceRate, int targetRate) {
-        if (sourceRate == targetRate) {
-            return pcmData;
-        }
-
-        int bytesPerSample = bitsPerSample / 8;
-        int sourceSamples = pcmData.length / bytesPerSample;
-        double ratio = (double) targetRate / sourceRate;
-        int targetSamples = (int) (sourceSamples * ratio);
-
-        if (targetSamples <= 0) {
-            return pcmData;
-        }
-
-        byte[] resampled = new byte[targetSamples * bytesPerSample];
-
-        for (int i = 0; i < targetSamples; i++) {
-            double srcIndex = i / ratio;
-            int srcIdx = (int) srcIndex;
-            double frac = srcIndex - srcIdx;
-
-            if (srcIdx >= sourceSamples - 1) {
-                srcIdx = sourceSamples - 1;
-                frac = 0;
-            }
-
-            if (bitsPerSample == 16) {
-                short sample1 = (short) ((pcmData[srcIdx * bytesPerSample + 1] << 8) | (pcmData[srcIdx * bytesPerSample] & 0xFF));
-                short interpolated;
-                if (frac > 0) {
-                    // 仅在需要插值时访问下一位；当 srcIdx 已是末位采样（被 clamp 后 frac=0），
-                    // 若仍读 srcIdx+1 会越界（length-1 之后的位置）。frac=0 时结果即 sample1。
-                    short sample2 = (short) ((pcmData[(srcIdx + 1) * bytesPerSample + 1] << 8) | (pcmData[(srcIdx + 1) * bytesPerSample] & 0xFF));
-                    interpolated = (short) (sample1 + (sample2 - sample1) * frac);
-                } else {
-                    interpolated = sample1;
+    /** PCM 字节流 -> 归一化浮点采样（交错排列，取值范围 [-1,1]）。 */
+    private static float[] pcmToFloats(byte[] data, int bits, int audioFormat) {
+        int bytes = bits / 8;
+        if (bytes <= 0) bytes = 2;
+        int count = data.length / bytes;
+        float[] out = new float[count];
+        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < count; i++) {
+            int off = i * bytes;
+            float value;
+            switch (bits) {
+                case 8: // WAV 8bit 为无符号
+                    value = (data[off] & 0xFF) / 128.0f - 1.0f;
+                    break;
+                case 16:
+                    value = buffer.getShort(off) / 32768.0f;
+                    break;
+                case 24: {
+                    int v = (data[off] & 0xFF) | ((data[off + 1] & 0xFF) << 8) | ((data[off + 2] & 0xFF) << 16);
+                    if ((v & 0x800000) != 0) v |= 0xFF000000; // 符号扩展
+                    value = v / 8388608.0f;
+                    break;
                 }
-                resampled[i * bytesPerSample] = (byte) (interpolated & 0xFF);
-                resampled[i * bytesPerSample + 1] = (byte) ((interpolated >> 8) & 0xFF);
-            } else if (bitsPerSample == 8) {
-                int sample1 = pcmData[srcIdx * bytesPerSample] & 0xFF;
-                int interpolated;
-                if (frac > 0) {
-                    int sample2 = pcmData[(srcIdx + 1) * bytesPerSample] & 0xFF;
-                    interpolated = (int) (sample1 + (sample2 - sample1) * frac);
-                } else {
-                    interpolated = sample1;
-                }
-                resampled[i * bytesPerSample] = (byte) interpolated;
+                case 32:
+                    value = audioFormat == 3 ? buffer.getFloat(off) : buffer.getInt(off) / 2147483648.0f;
+                    break;
+                case 64:
+                    value = audioFormat == 3
+                            ? (float) buffer.getDouble(off)
+                            : (float) (buffer.getLong(off) / (double) Long.MAX_VALUE);
+                    break;
+                default:
+                    value = 0f;
+                    break;
             }
+            out[i] = clamp(value);
         }
-        return resampled;
+        return out;
     }
 
-    private byte[] convertBitDepth(byte[] pcmData, int sourceBits, int targetBits) {
-        int sourceBytes = sourceBits / 8;
-        int targetBytes = targetBits / 8;
-        int sourceSamples = pcmData.length / sourceBytes;
-        byte[] converted = new byte[sourceSamples * targetBytes];
-
-        if (targetBits == 16 && sourceBits == 8) {
-            for (int i = 0; i < sourceSamples; i++) {
-                int sample8 = pcmData[i] & 0xFF;
-                short sample16 = (short) ((sample8 - 128) << 8);
-                converted[i * 2] = (byte) (sample16 & 0xFF);
-                converted[i * 2 + 1] = (byte) ((sample16 >> 8) & 0xFF);
+    /** 归一化浮点采样 -> 整数 PCM 字节流（输出 WAV fmt=1）。 */
+    private static byte[] floatsToPcm(float[] samples, int bits) {
+        int bytes = bits / 8;
+        if (bytes <= 0) bytes = 2;
+        byte[] out = new byte[samples.length * bytes];
+        ByteBuffer buffer = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
+        for (int i = 0; i < samples.length; i++) {
+            float v = clamp(samples[i]);
+            switch (bits) {
+                case 8:
+                    out[i] = (byte) Math.round((v + 1f) * 127.5f);
+                    break;
+                case 16:
+                    buffer.putShort(i * 2, (short) Math.round(v * 32767f));
+                    break;
+                case 24: {
+                    int iv = Math.round(v * 8388607f);
+                    out[i * 3] = (byte) iv;
+                    out[i * 3 + 1] = (byte) (iv >> 8);
+                    out[i * 3 + 2] = (byte) (iv >> 16);
+                    break;
+                }
+                case 32: {
+                    long lv = Math.round(v * 2147483647.0);
+                    buffer.putInt(i * 4, (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, lv)));
+                    break;
+                }
+                default:
+                    buffer.putShort(i * 2, (short) Math.round(v * 32767f));
+                    break;
             }
-        } else if (targetBits == 8 && sourceBits == 16) {
-            for (int i = 0; i < sourceSamples; i++) {
-                short sample16 = (short) ((pcmData[i * 2 + 1] << 8) | (pcmData[i * 2] & 0xFF));
-                int sample8 = (sample16 >> 8) + 128;
-                converted[i] = (byte) sample8;
-            }
-        } else {
-            System.arraycopy(pcmData, 0, converted, 0, Math.min(pcmData.length, converted.length));
         }
-        return converted;
+        return out;
+    }
+
+    /** 声道转换：单声道->立体声复制；立体声->单声道取平均；多声道->立体声取前两声道。 */
+    private static float[] changeChannels(float[] src, int srcChannels, int dstChannels) {
+        if (srcChannels <= 0 || dstChannels <= 0 || src.length < srcChannels) return new float[0];
+        int frames = src.length / srcChannels;
+        if (srcChannels == dstChannels) return src;
+        float[] out = new float[frames * dstChannels];
+        for (int f = 0; f < frames; f++) {
+            float left = src[f * srcChannels];
+            float right = srcChannels >= 2 ? src[f * srcChannels + 1] : left;
+            for (int c = 0; c < dstChannels; c++) {
+                out[f * dstChannels + c] = dstChannels == 1 ? (left + right) / 2f : (c % 2 == 0 ? left : right);
+            }
+        }
+        return out;
+    }
+
+    /** 线性插值重采样（按帧处理，避免声道错位）。 */
+    private static float[] resampleFloats(float[] src, int sourceRate, int targetRate, int channels) {
+        if (sourceRate <= 0 || targetRate <= 0 || channels <= 0) return new float[0];
+        if (sourceRate == targetRate) return src;
+        int frames = src.length / channels;
+        if (frames == 0) return new float[0];
+        int targetFrames = (int) Math.round((double) frames * targetRate / sourceRate);
+        if (targetFrames <= 0) return new float[0];
+        float[] out = new float[targetFrames * channels];
+        for (int i = 0; i < targetFrames; i++) {
+            double pos = (double) i * sourceRate / targetRate;
+            int i0 = (int) pos;
+            float frac = (float) (pos - i0);
+            if (i0 >= frames - 1) {
+                i0 = frames - 1;
+                frac = 0f;
+            }
+            if (i0 < 0) i0 = 0;
+            for (int c = 0; c < channels; c++) {
+                float a = src[i0 * channels + c];
+                float b = (i0 + 1 < frames) ? src[(i0 + 1) * channels + c] : a;
+                out[i * channels + c] = a + (b - a) * frac;
+            }
+        }
+        return out;
     }
 
     private static class ByteArrayMediaDataSource extends android.media.MediaDataSource {
